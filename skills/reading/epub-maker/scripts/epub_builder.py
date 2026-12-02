@@ -228,6 +228,14 @@ figure img, p img {
   border-radius: 4px;
 }
 
+/* Scanned line-art figures stay crisp in Dark Mode */
+figure.scan-fig img {
+  background-color: #FFFFFF;
+  padding: 6px;
+  border-radius: 6px;
+  box-sizing: border-box;
+}
+
 figcaption {
   margin-top: 0.4em;
   font-size: 0.84em;

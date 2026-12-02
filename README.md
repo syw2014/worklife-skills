@@ -27,7 +27,7 @@
 
 | Skill | 最新版本 | 核心能力 | 详细文档 | 安装 / 下载 |
 | :--- | :---: | :--- | :--- | :--- |
-| **[`epub-maker`](./skills/reading/epub-maker/)** | [`v1.0.1`](https://github.com/syw2014/worklife-skills/releases/tag/epub-maker-v1.0.1) | 将 **PDF（文字版 / Type 3 网页打印版 / 扫描版 OCR）、TXT、Markdown、Word (`.docx`)、PPT (`.pptx`)、图片/漫画/拍书截图** 一键重排为高品质 EPUB3 电子书。专项适配**微信读书**（日间 / 护眼 / 夜间深色模式与字体切换），自动生成 3:4 书架封面、双层级目录与严格 XML 校验。 | [代码与用法](./skills/reading/epub-maker/README.md) · [SKILL.md](./skills/reading/epub-maker/SKILL.md) | [SkillHub](https://skillhub.cn/skills/user_18966f99/epub-maker) · [Release ZIP](https://github.com/syw2014/worklife-skills/releases/tag/epub-maker-v1.0.1) |
+| **[`epub-maker`](./skills/reading/epub-maker/)** | [`v1.1.0`](https://github.com/syw2014/worklife-skills/releases/tag/epub-maker-v1.1.0) | 将 **PDF（文字版 / Type 3 网页打印版 / 扫描版 OCR）、TXT、Markdown、Word (`.docx`)、PPT (`.pptx`)、图片/漫画/拍书截图** 一键重排为高品质 EPUB3 电子书。支持**云端视觉优先（WorkBuddy/千问办公免装本地 OCR）**、扫描页图文分离保图、**微信读书**深色/护眼适配、3:4 封面与双层级目录。 | [代码与用法](./skills/reading/epub-maker/README.md) · [SKILL.md](./skills/reading/epub-maker/SKILL.md) | [SkillHub](https://skillhub.cn/skills/user_18966f99/epub-maker) · [Release ZIP](https://github.com/syw2014/worklife-skills/releases/tag/epub-maker-v1.1.0) |
 
 ---
 
@@ -37,6 +37,7 @@
 
 | Release Tag | 发布日期 | 包含包与版本 | 说明 |
 | :--- | :--- | :--- | :--- |
+| [`epub-maker-v1.1.0`](https://github.com/syw2014/worklife-skills/releases/tag/epub-maker-v1.1.0) | 2026-12-02 | `epub-maker` (`v1.1.0`) · 附件 `epub-maker-v1.1.0.zip` | 新增云端/宿主能力优先三级 OCR 路由、Windows 全面兼容修复（UTF-8/路径/按需安装）、扫描页插图自动裁剪与深色模式线稿安全框 |
 | [`epub-maker-v1.0.1`](https://github.com/syw2014/worklife-skills/releases/tag/epub-maker-v1.0.1) | 2026-12-02 | `epub-maker` (`v1.0.1`) · 附件 `epub-maker-v1.0.1.zip` | 首发全格式 EPUB3 精排制作技能，专项适配微信读书、SkillHub 与 WorkBuddy |
 
 ---

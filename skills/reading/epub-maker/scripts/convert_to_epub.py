@@ -3,16 +3,36 @@
 Multi-format to EPUB3 converter optimized for WeChat Reading (微信读书).
 Supports: PDF (.pdf), TXT (.txt), Markdown (.md / folder), Word (.docx),
 PowerPoint (.pptx), and Images (.jpg/.png/.webp / folder).
+
+v1.1.0:
+  - Cross-platform Windows/macOS/Linux UTF-8 console & path safety
+  - 3-tier OCR engine routing (Cloud VLM API / macOS Apple Vision / RapidOCR)
+  - Optional layout-aware scanned-page illustration extraction (--scan-figures)
 """
 
 import argparse
+import base64
 from collections import Counter
 import html
 import io
+import json
 import os
+import platform
 import re
+import shutil
+import subprocess
 import sys
+import tempfile
+import urllib.request
 from typing import List, Optional, Tuple
+
+# Ensure Windows GBK consoles never crash when printing Unicode / CJK symbols
+for _stream in (sys.stdout, sys.stderr):
+    if hasattr(_stream, "reconfigure"):
+        try:
+            _stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 if SCRIPT_DIR not in sys.path:
@@ -44,7 +64,8 @@ def natural_sort_key(path: str):
 
 
 def read_text_auto_encoding(path: str) -> str:
-    raw = open(path, "rb").read()
+    with open(path, "rb") as f:
+        raw = f.read()
     for enc in ("utf-8-sig", "utf-8", "gb18030", "gbk", "big5", "utf-16"):
         try:
             return raw.decode(enc)
@@ -57,6 +78,199 @@ def clean_inline_text(text: str) -> str:
     text = text.replace("\u00a0", " ").replace("\u3000", " ")
     text = re.sub(r"[ \t]+", " ", text)
     return text.strip()
+
+
+# ---------------------------------------------------------------------------
+# OCR Backends (Tier 2: Cloud VLM API | Tier 3: macOS Vision / RapidOCR)
+# Note: Tier 1 (Host Agent built-in cloud vision) hands clean Markdown directly
+# to convert_markdown(), requiring zero OCR packages on the user's machine.
+# ---------------------------------------------------------------------------
+
+VISION_SWIFT_SRC = r"""
+import Foundation
+import Vision
+import AppKit
+
+struct OcrLine: Codable { let text: String; let x0: Double; let y0: Double; let x1: Double; let y1: Double }
+struct PageResult: Codable { let file: String; let lines: [OcrLine] }
+
+func ocrImage(path: String) -> PageResult {
+    let url = URL(fileURLWithPath: path)
+    guard let img = NSImage(contentsOf: url),
+          let cgImg = img.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
+        return PageResult(file: path, lines: [])
+    }
+    let w = Double(cgImg.width), h = Double(cgImg.height)
+    var out: [OcrLine] = []
+    let req = VNRecognizeTextRequest { request, error in
+        guard error == nil, let obs = request.results as? [VNRecognizedTextObservation] else { return }
+        for o in obs {
+            guard let top = o.topCandidates(1).first else { continue }
+            let b = o.boundingBox
+            out.append(OcrLine(text: top.string, x0: b.origin.x * w, y0: (1.0 - b.origin.y - b.size.height) * h,
+                               x1: (b.origin.x + b.size.width) * w, y1: (1.0 - b.origin.y) * h))
+        }
+    }
+    req.recognitionLevel = .accurate
+    req.recognitionLanguages = ["zh-Hans", "zh-Hant", "en-US"]
+    req.usesLanguageCorrection = true
+    try? VNImageRequestHandler(cgImage: cgImg, options: [:]).perform([req])
+    out.sort { abs($0.y0 - $1.y0) > 12 ? $0.y0 < $1.y0 : $0.x0 < $1.x0 }
+    return PageResult(file: path, lines: out)
+}
+
+let files = Array(CommandLine.arguments.dropFirst())
+var results = Array<PageResult?>(repeating: nil, count: files.count)
+let lock = NSLock()
+DispatchQueue.concurrentPerform(iterations: files.count) { idx in
+    let r = ocrImage(path: files[idx])
+    lock.lock(); results[idx] = r; lock.unlock()
+}
+if let data = try? JSONEncoder().encode(results.compactMap { $0 }),
+   let s = String(data: data, encoding: .utf8) { print(s) }
+"""
+
+
+def _get_macos_vision_bin() -> Optional[str]:
+    if platform.system() != "Darwin" or not shutil.which("swiftc"):
+        return None
+    cache_dir = os.path.expanduser("~/.cache/epub-maker")
+    os.makedirs(cache_dir, exist_ok=True)
+    bin_path = os.path.join(cache_dir, "vision_ocr_v1")
+    if os.path.exists(bin_path):
+        return bin_path
+    src_path = os.path.join(cache_dir, "vision_ocr_v1.swift")
+    with open(src_path, "w", encoding="utf-8") as f:
+        f.write(VISION_SWIFT_SRC)
+    res = subprocess.run(["swiftc", "-O", src_path, "-o", bin_path], capture_output=True, text=True)
+    return bin_path if res.returncode == 0 else None
+
+
+def _ocr_cloud_api(img_bytes: bytes) -> List[str]:
+    """Optional OpenAI-compatible Vision API (supports DashScope Qwen-VL / OpenAI / compatible endpoints)."""
+    api_key = os.environ.get("EPUB_OCR_API_KEY") or os.environ.get("DASHSCOPE_API_KEY") or os.environ.get("OPENAI_API_KEY")
+    if not api_key:
+        raise RuntimeError("Cloud OCR API requested but EPUB_OCR_API_KEY / DASHSCOPE_API_KEY / OPENAI_API_KEY is not set.")
+    if os.environ.get("EPUB_OCR_API_BASE"):
+        base_url = os.environ["EPUB_OCR_API_BASE"].rstrip("/")
+    elif os.environ.get("DASHSCOPE_API_KEY") and not os.environ.get("OPENAI_API_KEY"):
+        base_url = "https://dashscope.aliyuncs.com/compatible-mode/v1"
+    else:
+        base_url = "https://api.openai.com/v1"
+    model = os.environ.get("EPUB_OCR_MODEL") or ("qwen-vl-plus" if "dashscope" in base_url else "gpt-4o-mini")
+    b64 = base64.b64encode(img_bytes).decode("ascii")
+    payload = {
+        "model": model,
+        "messages": [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "请准确识别图片中的正文文字，保持原有段落与章节标题，忽略页眉页码与水印，只输出纯文本，不要添加任何解释。"},
+                    {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{b64}"}},
+                ],
+            }
+        ],
+    }
+    req = urllib.request.Request(
+        f"{base_url}/chat/completions",
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json", "Authorization": f"Bearer {api_key}"},
+    )
+    with urllib.request.urlopen(req, timeout=90) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+    content = data["choices"][0]["message"]["content"]
+    return [clean_inline_text(ln) for ln in content.splitlines() if clean_inline_text(ln)]
+
+
+def _ocr_rapidocr_bytes(img_bytes: bytes) -> List[str]:
+    from rapidocr_onnxruntime import RapidOCR
+
+    if not hasattr(_ocr_rapidocr_bytes, "_engine"):
+        _ocr_rapidocr_bytes._engine = RapidOCR()
+    result, _ = _ocr_rapidocr_bytes._engine(img_bytes)
+    if not result:
+        return []
+    items = sorted(result, key=lambda r: (r[0][0][1], r[0][0][0]))
+    return [clean_inline_text(r[1]) for r in items if clean_inline_text(r[1])]
+
+
+def _ocr_batch_images(img_bytes_list: List[bytes], engine: str = "auto") -> List[List[str]]:
+    """Run OCR on a list of page images using the best available backend."""
+    if engine == "cloud-api":
+        return [_ocr_cloud_api(b) for b in img_bytes_list]
+
+    if engine in ("auto", "vision"):
+        vbin = _get_macos_vision_bin()
+        if vbin:
+            with tempfile.TemporaryDirectory() as tmpd:
+                paths = []
+                for idx, b in enumerate(img_bytes_list):
+                    p = os.path.join(tmpd, f"p{idx:05d}.png")
+                    with open(p, "wb") as f:
+                        f.write(b)
+                    paths.append(p)
+                res = subprocess.run([vbin] + paths, capture_output=True, text=True)
+                if res.returncode == 0 and res.stdout.strip():
+                    parsed = json.loads(res.stdout)
+                    by_f = {os.path.basename(item["file"]): [clean_inline_text(l["text"]) for l in item["lines"] if clean_inline_text(l["text"])] for item in parsed}
+                    return [by_f.get(os.path.basename(p), []) for p in paths]
+        if engine == "vision":
+            raise RuntimeError("macOS Apple Vision OCR is only available on macOS with swiftc installed.")
+
+    # Fallback: RapidOCR (cross-platform Windows / Linux / macOS)
+    return [_ocr_rapidocr_bytes(b) for b in img_bytes_list]
+
+
+def _extract_scan_figures_from_page(img_bytes: bytes, page_no: int) -> List[Tuple[bytes, str, str]]:
+    """
+    Lightweight OpenCV graphic-region detector for scanned book pages.
+    Returns list of (opt_bytes, media_type, ext) for detected diagrams/illustrations.
+    Gracefully returns [] if cv2/numpy are not installed.
+    """
+    try:
+        import cv2
+        import numpy as np
+        from PIL import Image
+    except ImportError:
+        return []
+
+    im = Image.open(io.BytesIO(img_bytes)).convert("L")
+    arr = np.array(im)
+    H, W = arr.shape
+    # Ignore top 8% running header band and light gray watermarks (> 185)
+    top_cut = int(H * 0.08)
+    body = arr[top_cut:, :].copy()
+    body[body > 225] = 255
+    ink = (body < 175).astype(np.uint8) * 255
+
+    # Horizontal projection to find tall contiguous non-text graphic bands (>= 110px tall)
+    row_ink = (ink > 0).sum(axis=1) > max(4, int(W * 0.005))
+    bands = []
+    start = None
+    for y, has_ink in enumerate(row_ink):
+        if has_ink and start is None:
+            start = y
+        elif not has_ink and start is not None:
+            if y - start >= 110:
+                bands.append((start, y))
+            start = None
+    if start is not None and len(row_ink) - start >= 110:
+        bands.append((start, len(row_ink)))
+
+    out = []
+    for y0, y1 in bands:
+        sub = ink[y0:y1, :]
+        xs = np.where((sub > 0).sum(axis=0) > 2)[0]
+        if len(xs) == 0:
+            continue
+        x0, x1 = max(0, int(xs.min()) - 10), min(W, int(xs.max()) + 10)
+        if (x1 - x0) < 120:
+            continue
+        crop = body[max(0, y0 - 8):min(body.shape[0], y1 + 8), x0:x1]
+        buf = io.BytesIO()
+        Image.fromarray(crop).convert("RGB").save(buf, format="PNG")
+        out.append(optimize_content_image(buf.getvalue(), max_dim=1400, quality=88))
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -87,7 +301,6 @@ def convert_txt(input_path: str, meta: BookMeta) -> Tuple[List[Chapter], List[Bo
     if cur_paras or not sections:
         sections.append((cur_title, cur_paras))
 
-    # Drop empty leading default section if real chapters were found immediately
     if len(sections) > 1 and not sections[0][1]:
         sections = sections[1:]
 
@@ -122,7 +335,9 @@ def _embed_local_md_images(html_str: str, base_dir: str, images: List[BookImage]
         abs_p = os.path.normpath(os.path.join(base_dir, src))
         if not os.path.exists(abs_p):
             return m.group(0)
-        opt_bytes, mtype, ext = optimize_content_image(open(abs_p, "rb").read())
+        with open(abs_p, "rb") as f:
+            raw_bytes = f.read()
+        opt_bytes, mtype, ext = optimize_content_image(raw_bytes)
         img_id = f"img{len(images) + 1:04d}"
         fname = f"{img_id}{ext}"
         images.append(BookImage(id=img_id, filename=fname, media_type=mtype, data=opt_bytes))
@@ -132,7 +347,6 @@ def _embed_local_md_images(html_str: str, base_dir: str, images: List[BookImage]
 
 
 def _xhtml_fix_void_tags(html_str: str) -> str:
-    # Ensure HTML5 void tags are self-closed for strict XHTML
     html_str = re.sub(r"<(br|hr)(\s[^>]*)?(?<!/)>", r"<\1\2/>", html_str)
     html_str = re.sub(r"<img([^>]*?)(?<!/)>", r"<img\1/>", html_str)
     return html_str
@@ -173,7 +387,6 @@ def convert_markdown(input_path: str, meta: BookMeta) -> Tuple[List[Chapter], Li
         mf = md_files[0]
         txt = read_text_auto_encoding(mf)
         base_dir = os.path.dirname(mf)
-        # Split on top-level "# " headings (ignoring code fences)
         chunks: List[Tuple[str, List[str]]] = []
         in_code = False
         cur_title = meta.title
@@ -209,12 +422,13 @@ def convert_markdown(input_path: str, meta: BookMeta) -> Tuple[List[Chapter], Li
 def convert_docx(input_path: str, meta: BookMeta) -> Tuple[List[Chapter], List[BookImage], Optional[bytes]]:
     import docx
     from docx.oxml.ns import qn
+    from docx.table import Table
+    from docx.text.paragraph import Paragraph
 
     doc = docx.Document(input_path)
     images: List[BookImage] = []
     rel_to_img: dict = {}
 
-    # Extract embedded images from relationships
     for rId, rel in doc.part.rels.items():
         if "image" in rel.reltype:
             try:
@@ -230,7 +444,6 @@ def convert_docx(input_path: str, meta: BookMeta) -> Tuple[List[Chapter], List[B
     def render_runs(para) -> str:
         parts = []
         for run in para.runs:
-            # Check for inline drawings/images inside this run
             for blip in run._element.findall(".//" + qn("a:blip")):
                 embed = blip.get(qn("r:embed"))
                 if embed and embed in rel_to_img:
@@ -248,10 +461,6 @@ def convert_docx(input_path: str, meta: BookMeta) -> Tuple[List[Chapter], List[B
             else:
                 parts.append(esc)
         return "".join(parts).strip()
-
-    # Walk body elements in document order (paragraphs + tables)
-    from docx.table import Table
-    from docx.text.paragraph import Paragraph
 
     sections: List[Tuple[str, List[str]]] = []
     cur_title = meta.title
@@ -271,11 +480,8 @@ def convert_docx(input_path: str, meta: BookMeta) -> Tuple[List[Chapter], List[B
             style_name = (para.style.name or "").lower() if para.style else ""
             rendered = render_runs(para)
             plain = para.text.strip()
-
             if not rendered:
                 continue
-
-            # Heading 1 -> split new chapter
             if style_name.startswith("heading 1") or style_name in ("标题 1", "title"):
                 close_list()
                 if cur_blocks:
@@ -328,7 +534,7 @@ def convert_docx(input_path: str, meta: BookMeta) -> Tuple[List[Chapter], List[B
 
 
 # ---------------------------------------------------------------------------
-# 4. PowerPoint (.pptx) Converter (Reflowable reading mode with speaker notes)
+# 4. PowerPoint (.pptx) Converter
 # ---------------------------------------------------------------------------
 
 def convert_pptx(input_path: str, meta: BookMeta) -> Tuple[List[Chapter], List[BookImage], Optional[bytes]]:
@@ -351,7 +557,6 @@ def convert_pptx(input_path: str, meta: BookMeta) -> Tuple[List[Chapter], List[B
             f"<h1>{html.escape(slide_title)}</h1>",
         ]
 
-        # Sort shapes top-to-bottom, left-to-right
         shapes = sorted(slide.shapes, key=lambda sh: (getattr(sh, "top", 0) or 0, getattr(sh, "left", 0) or 0))
         for sh in shapes:
             if slide.shapes.title is not None and sh == slide.shapes.title:
@@ -379,7 +584,6 @@ def convert_pptx(input_path: str, meta: BookMeta) -> Tuple[List[Chapter], List[B
                     txt = clean_inline_text(p.text)
                     if not txt:
                         continue
-                    # Format runs preserving bold/italic
                     run_html = []
                     for r in p.runs:
                         rt = r.text
@@ -403,7 +607,6 @@ def convert_pptx(input_path: str, meta: BookMeta) -> Tuple[List[Chapter], List[B
                 if list_items:
                     parts.append("<ul>\n" + "\n".join(list_items) + "\n</ul>")
 
-        # Speaker notes (great context for reading slides as a book!)
         if slide.has_notes_slide and slide.notes_slide.notes_text_frame:
             notes_txt = slide.notes_slide.notes_text_frame.text.strip()
             if notes_txt:
@@ -436,23 +639,11 @@ def convert_pptx(input_path: str, meta: BookMeta) -> Tuple[List[Chapter], List[B
 # 5. Images Converter (Gallery / Illustrated mode OR OCR Text mode)
 # ---------------------------------------------------------------------------
 
-def _run_rapidocr_on_bytes(img_bytes: bytes) -> List[str]:
-    from rapidocr_onnxruntime import RapidOCR
-
-    if not hasattr(_run_rapidocr_on_bytes, "_engine"):
-        _run_rapidocr_on_bytes._engine = RapidOCR()
-    result, _ = _run_rapidocr_on_bytes._engine(img_bytes)
-    if not result:
-        return []
-    # Sort top-to-bottom by y coordinate
-    items = sorted(result, key=lambda r: (r[0][0][1], r[0][0][0]))
-    return [clean_inline_text(r[1]) for r in items if clean_inline_text(r[1])]
-
-
 def convert_images(
     input_paths: List[str],
     meta: BookMeta,
     image_mode: str = "gallery",
+    ocr_engine: str = "auto",
 ) -> Tuple[List[Chapter], List[BookImage], Optional[bytes]]:
     files: List[str] = []
     for p in input_paths:
@@ -468,15 +659,17 @@ def convert_images(
 
     images: List[BookImage] = []
     chapters: List[Chapter] = []
-    cover_bytes = open(files[0], "rb").read() if image_mode == "gallery" else None
+    with open(files[0], "rb") as f:
+        first_bytes = f.read()
+    cover_bytes = first_bytes if image_mode == "gallery" else None
 
     if image_mode == "ocr":
-        all_lines: List[str] = []
-        for idx, fp in enumerate(files, 1):
-            raw_bytes = open(fp, "rb").read()
-            lines = _run_rapidocr_on_bytes(raw_bytes)
-            all_lines.extend(lines)
-        # Merge lines into readable paragraphs
+        raw_list = []
+        for fp in files:
+            with open(fp, "rb") as f:
+                raw_list.append(f.read())
+        pages_lines = _ocr_batch_images(raw_list, engine=ocr_engine)
+        all_lines = [ln for pl in pages_lines for ln in pl]
         paras = []
         buf = ""
         for ln in all_lines:
@@ -509,7 +702,9 @@ def convert_images(
             chapters.append(Chapter(id=f"ch{ch_idx:03d}", filename=f"ch{ch_idx:03d}.xhtml", title=cur_title, body_html="\n".join(cur_blocks)))
     else:
         for idx, fp in enumerate(files, 1):
-            opt_bytes, mtype, ext = optimize_content_image(open(fp, "rb").read(), max_dim=1800, quality=88)
+            with open(fp, "rb") as f:
+                raw_bytes = f.read()
+            opt_bytes, mtype, ext = optimize_content_image(raw_bytes, max_dim=1800, quality=88)
             img_id = f"img{idx:04d}"
             fname = f"{img_id}{ext}"
             images.append(BookImage(id=img_id, filename=fname, media_type=mtype, data=opt_bytes))
@@ -529,62 +724,72 @@ def convert_images(
 
 
 # ---------------------------------------------------------------------------
-# 6. PDF Converter (Digital Text + Type3 Bold/Italic + Embedded Images + OCR Fallback)
+# 6. PDF Converter (Digital Text + Embedded Images + 3-Tier OCR + Scan Figures)
 # ---------------------------------------------------------------------------
 
 def convert_pdf(
     input_path: str,
     meta: BookMeta,
     pdf_mode: str = "auto",
+    ocr_engine: str = "auto",
+    scan_figures: bool = True,
 ) -> Tuple[List[Chapter], List[BookImage], Optional[bytes]]:
     import fitz
 
     doc = fitz.open(input_path)
     total_pages = len(doc)
 
-    # Render page 1 as cover
     cover_pix = doc[0].get_pixmap(dpi=220)
     cover_bytes = cover_pix.tobytes("png")
 
-    # Detect scanned PDF
     sample_pages = min(total_pages, 10)
     avg_chars = sum(len(doc[i].get_text("text").strip()) for i in range(sample_pages)) / max(1, sample_pages)
     is_scanned = avg_chars < 20
 
-    if pdf_mode == "image" or (pdf_mode == "auto" and is_scanned):
-        if pdf_mode == "image":
-            images: List[BookImage] = []
-            chapters: List[Chapter] = []
-            for i in range(total_pages):
-                pix = doc[i].get_pixmap(dpi=180)
-                opt_bytes, mtype, ext = optimize_content_image(pix.tobytes("png"), max_dim=1800, quality=86)
-                img_id = f"page_img{i + 1:04d}"
-                fname = f"{img_id}{ext}"
-                images.append(BookImage(id=img_id, filename=fname, media_type=mtype, data=opt_bytes))
-                chapters.append(
-                    Chapter(
-                        id=f"p{i + 1:04d}",
-                        filename=f"p{i + 1:04d}.xhtml",
-                        title=f"第 {i + 1} 页",
-                        body_html=f'<div class="gallery-wrap"><img src="../Images/{fname}" alt="第 {i + 1} 页"/></div>',
-                        body_class="gallery-page",
-                    )
+    if pdf_mode == "image":
+        images: List[BookImage] = []
+        chapters: List[Chapter] = []
+        for i in range(total_pages):
+            pix = doc[i].get_pixmap(dpi=180)
+            opt_bytes, mtype, ext = optimize_content_image(pix.tobytes("png"), max_dim=1800, quality=86)
+            img_id = f"page_img{i + 1:04d}"
+            fname = f"{img_id}{ext}"
+            images.append(BookImage(id=img_id, filename=fname, media_type=mtype, data=opt_bytes))
+            chapters.append(
+                Chapter(
+                    id=f"p{i + 1:04d}",
+                    filename=f"p{i + 1:04d}.xhtml",
+                    title=f"第 {i + 1} 页",
+                    body_html=f'<div class="gallery-wrap"><img src="../Images/{fname}" alt="第 {i + 1} 页"/></div>',
+                    body_class="gallery-page",
                 )
-            return chapters, images, cover_bytes
-        else:
-            # Scanned PDF -> OCR into reflowable text
-            all_lines = []
-            for i in range(total_pages):
-                pix = doc[i].get_pixmap(dpi=180)
-                all_lines.extend(_run_rapidocr_on_bytes(pix.tobytes("png")))
-            # Delegate to paragraph/chapter assembly
-            tmp_txt = "\n".join(all_lines)
-            chapters = []
-            cur_title = meta.title
-            cur_blocks = [f"<h1>{html.escape(cur_title)}</h1>"]
-            buf = ""
-            ch_idx = 1
-            for ln in tmp_txt.splitlines():
+            )
+        return chapters, images, cover_bytes
+
+    if pdf_mode == "ocr" or (pdf_mode == "auto" and is_scanned):
+        page_pngs = [doc[i].get_pixmap(dpi=180).tobytes("png") for i in range(total_pages)]
+        pages_lines = _ocr_batch_images(page_pngs, engine=ocr_engine)
+
+        images = []
+        chapters = []
+        cur_title = meta.title
+        cur_blocks = [f"<h1>{html.escape(cur_title)}</h1>"]
+        buf = ""
+        ch_idx = 1
+
+        for p_idx, lines in enumerate(pages_lines):
+            if scan_figures:
+                figs = _extract_scan_figures_from_page(page_pngs[p_idx], p_idx + 1)
+                for f_i, (opt_b, mtype, ext) in enumerate(figs, 1):
+                    img_id = f"fig_p{p_idx + 1:04d}_{f_i}"
+                    fname = f"{img_id}{ext}"
+                    images.append(BookImage(id=img_id, filename=fname, media_type=mtype, data=opt_b))
+                    if buf:
+                        cur_blocks.append(f"<p>{html.escape(buf)}</p>")
+                        buf = ""
+                    cur_blocks.append(f'<figure class="scan-fig"><img src="../Images/{fname}" alt=""/></figure>')
+
+            for ln in lines:
                 s = clean_inline_text(ln)
                 if not s or re.match(r"^\d{1,4}$", s):
                     continue
@@ -602,13 +807,12 @@ def convert_pdf(
                     if s[-1] in "。！？…；”」":
                         cur_blocks.append(f"<p>{html.escape(buf)}</p>")
                         buf = ""
-            if buf:
-                cur_blocks.append(f"<p>{html.escape(buf)}</p>")
-            chapters.append(Chapter(id=f"ch{ch_idx:03d}", filename=f"ch{ch_idx:03d}.xhtml", title=cur_title, body_html="\n".join(cur_blocks)))
-            return chapters, [], cover_bytes
+        if buf:
+            cur_blocks.append(f"<p>{html.escape(buf)}</p>")
+        chapters.append(Chapter(id=f"ch{ch_idx:03d}", filename=f"ch{ch_idx:03d}.xhtml", title=cur_title, body_html="\n".join(cur_blocks)))
+        return chapters, images, cover_bytes
 
     # Digital text PDF extraction
-    # 1. Determine dominant body font size across sample pages
     size_counts = Counter()
     top_headers = Counter()
     bottom_footers = Counter()
@@ -637,17 +841,15 @@ def convert_pdf(
     repeated_headers = {k for k, v in top_headers.items() if v >= max(3, total_pages * 0.2)}
     repeated_footers = {k for k, v in bottom_footers.items() if v >= max(3, total_pages * 0.2)}
 
-    # 2. Check PDF embedded TOC (outline) for chapter boundaries
-    toc = doc.get_toc()  # [[level, title, page_1based], ...]
+    toc = doc.get_toc()
     toc_starts = {}
     if toc:
         for lvl, t_title, pno in toc:
             if lvl <= 2 and 1 <= pno <= total_pages and pno not in toc_starts:
                 toc_starts[pno] = (lvl, t_title.strip())
 
-    images: List[BookImage] = []
+    images = []
     seen_img_xrefs = set()
-
     sections: List[Tuple[str, List[str]]] = []
     cur_title = meta.title
     cur_blocks: List[str] = []
@@ -664,7 +866,6 @@ def convert_pdf(
         page = doc[p_idx]
         ph = page.rect.height
 
-        # Skip pure cover page (page 1 if it has very little text and total_pages > 3)
         if pno == 1 and total_pages > 3 and len(page.get_text("text").strip()) < 120:
             continue
 
@@ -675,7 +876,6 @@ def convert_pdf(
             cur_title = toc_starts[pno][1]
             cur_blocks = [f"<h1>{html.escape(cur_title)}</h1>"]
 
-        # Extract embedded raster images on this page
         for img_info in page.get_images(full=True):
             xref = img_info[0]
             if xref in seen_img_xrefs:
@@ -694,7 +894,6 @@ def convert_pdf(
             except Exception:
                 continue
 
-        # Extract text lines
         d = page.get_text("dict")
         for b in d["blocks"]:
             if b["type"] != 0:
@@ -704,7 +903,6 @@ def convert_pdf(
                 raw_txt = "".join(s["text"] for s in l["spans"]).strip()
                 if not raw_txt:
                     continue
-                # Skip repeated running headers/footers and bare page numbers
                 if y0 < ph * 0.08 and (raw_txt in repeated_headers or re.match(r"^\d{1,4}$", raw_txt)):
                     continue
                 if y1 > ph * 0.92 and (raw_txt in repeated_footers or re.match(r"^[-—\s]*\d{1,4}[-—\s]*$", raw_txt)):
@@ -712,7 +910,6 @@ def convert_pdf(
 
                 dom_size = max((round(s["size"], 1) for s in l["spans"] if s["text"].strip()), default=body_size)
 
-                # Heading detection (when no embedded TOC split this page)
                 if (dom_size >= h1_threshold and len(raw_txt) <= 50) or (
                     not toc_starts and len(raw_txt) <= 45 and CHAPTER_TITLE_RE.match(raw_txt)
                 ):
@@ -731,7 +928,6 @@ def convert_pdf(
                     cur_blocks.append(f'<h2 class="accent-heading">{html.escape(raw_txt)}</h2>')
                     continue
 
-                # Build inline HTML preserving native PDF bold/italic flags
                 span_parts = []
                 for s in l["spans"]:
                     st = s["text"]
@@ -751,11 +947,9 @@ def convert_pdf(
                         span_parts.append(esc)
                 line_html = "".join(span_parts).strip()
 
-                # Merge wrapped lines cleanly
                 if pending_para:
                     last_plain = re.sub(r"<[^>]+>", "", pending_para)
-                    first_plain = raw_txt
-                    need_sp = bool(re.match(r"[A-Za-z0-9]$", last_plain)) and bool(re.match(r"^[A-Za-z0-9]", first_plain))
+                    need_sp = bool(re.match(r"[A-Za-z0-9]$", last_plain)) and bool(re.match(r"^[A-Za-z0-9]", raw_txt))
                     pending_para += (" " if need_sp else "") + line_html
                 else:
                     pending_para = line_html
@@ -809,10 +1003,21 @@ def main():
         default="gallery",
         help="Image folder handling mode: 'gallery' (illustrated/manga) or 'ocr' (reflowable text)",
     )
+    parser.add_argument(
+        "--ocr-engine",
+        choices=["auto", "cloud-api", "vision", "rapidocr"],
+        default="auto",
+        help="OCR backend when local/API OCR is needed (auto: macOS Vision -> RapidOCR)",
+    )
+    parser.add_argument(
+        "--no-scan-figures",
+        action="store_true",
+        help="Disable automatic illustration cropping on scanned PDF pages",
+    )
     args = parser.parse_args()
 
     first = os.path.abspath(args.inputs[0])
-    default_title = os.path.splitext(os.path.basename(first.rstrip("/")))[0]
+    default_title = os.path.splitext(os.path.basename(first.rstrip("/\\")))[0]
     meta = BookMeta(
         title=args.title or default_title,
         author=args.author,
@@ -820,19 +1025,24 @@ def main():
         style=args.style,
     )
 
-    # Route by input type
     if len(args.inputs) > 1:
-        chapters, images, auto_cover = convert_images(args.inputs, meta, image_mode=args.image_mode)
+        chapters, images, auto_cover = convert_images(args.inputs, meta, image_mode=args.image_mode, ocr_engine=args.ocr_engine)
     elif os.path.isdir(first):
         entries = os.listdir(first)
         if any(e.lower().endswith(".md") for e in entries):
             chapters, images, auto_cover = convert_markdown(first, meta)
         else:
-            chapters, images, auto_cover = convert_images([first], meta, image_mode=args.image_mode)
+            chapters, images, auto_cover = convert_images([first], meta, image_mode=args.image_mode, ocr_engine=args.ocr_engine)
     else:
         ext = os.path.splitext(first)[1].lower()
         if ext == ".pdf":
-            chapters, images, auto_cover = convert_pdf(first, meta, pdf_mode=args.pdf_mode)
+            chapters, images, auto_cover = convert_pdf(
+                first,
+                meta,
+                pdf_mode=args.pdf_mode,
+                ocr_engine=args.ocr_engine,
+                scan_figures=not args.no_scan_figures,
+            )
         elif ext == ".txt":
             chapters, images, auto_cover = convert_txt(first, meta)
         elif ext in (".md", ".markdown"):
@@ -842,11 +1052,17 @@ def main():
         elif ext == ".pptx":
             chapters, images, auto_cover = convert_pptx(first, meta)
         elif ext in IMAGE_EXTS:
-            chapters, images, auto_cover = convert_images([first], meta, image_mode=args.image_mode)
+            chapters, images, auto_cover = convert_images([first], meta, image_mode=args.image_mode, ocr_engine=args.ocr_engine)
         else:
             raise ValueError(f"Unsupported input format: {ext}")
 
-    cover_bytes = open(args.cover, "rb").read() if args.cover else auto_cover
+    cover_bytes = None
+    if args.cover:
+        with open(args.cover, "rb") as f:
+            cover_bytes = f.read()
+    else:
+        cover_bytes = auto_cover
+
     out_path = build_epub_file(args.output, meta, chapters, images=images, cover_bytes=cover_bytes)
     report = validate_epub(out_path)
 

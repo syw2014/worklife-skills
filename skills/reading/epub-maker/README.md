@@ -44,24 +44,33 @@ epub-maker/
 
 ## 环境安装与命令行用法
 
+> **Windows（WorkBuddy / 千问办公）提示**：优先按需安装轻量核心包（约 10MB），无需提前安装重型 OCR 包；拍书截图或短扫描 PDF 优先使用宿主自带的云端视觉能力。
+
 ```bash
-# 安装依赖
-pip install -r requirements.txt
+# 1. 安装核心依赖（国内推荐清华镜像源）
+python -m pip install Pillow lxml Markdown PyMuPDF python-docx python-pptx -i https://pypi.tuna.tsinghua.edu.cn/simple
 
-# 1. PDF 转 EPUB（自动识别文字版 / 扫描版 OCR）
-python3 scripts/convert_to_epub.py book.pdf -o book.epub --title "书名" --author "作者"
+# （可选）仅在 Windows/Linux 处理上百页超大扫描 PDF 且不使用云端 API 时安装：
+# python -m pip install rapidocr-onnxruntime opencv-python-headless -i https://pypi.tuna.tsinghua.edu.cn/simple
 
-# 2. TXT 小说转 EPUB（首行缩进 2em）
-python3 scripts/convert_to_epub.py novel.txt -o novel.epub --author "作者" --style novel
+# 2. PDF 转 EPUB（自动识别文字版 / 扫描版；支持云端 API / macOS Vision / RapidOCR）
+python scripts/convert_to_epub.py book.pdf -o book.epub --title "书名" --author "作者"
 
-# 3. Word / Markdown / PPT 转 EPUB
-python3 scripts/convert_to_epub.py report.docx -o report.epub
-python3 scripts/convert_to_epub.py slides.pptx -o slides.epub --title "分享文稿"
-python3 scripts/convert_to_epub.py ./docs_folder -o handbook.epub --title "工作手册"
+# 使用通义千问 VL 等云端视觉 API 识别扫描 PDF（免装本地 OCR）
+# export DASHSCOPE_API_KEY=sk-xxx
+# python scripts/convert_to_epub.py scanned.pdf -o book.epub --pdf-mode ocr --ocr-engine cloud-api
 
-# 4. 图片文件夹转图集/漫画 EPUB 或 OCR 文字书
-python3 scripts/convert_to_epub.py ./manga_pages -o manga.epub --image-mode gallery
-python3 scripts/convert_to_epub.py ./book_photos -o book.epub --image-mode ocr
+# 3. TXT 小说转 EPUB（首行缩进 2em）
+python scripts/convert_to_epub.py novel.txt -o novel.epub --author "作者" --style novel
+
+# 4. Word / Markdown / PPT 转 EPUB
+python scripts/convert_to_epub.py report.docx -o report.epub
+python scripts/convert_to_epub.py slides.pptx -o slides.epub --title "分享文稿"
+python scripts/convert_to_epub.py ./docs_folder -o handbook.epub --title "工作手册"
+
+# 5. 图片文件夹转图集/漫画 EPUB 或 OCR 文字书
+python scripts/convert_to_epub.py ./manga_pages -o manga.epub --image-mode gallery
+python scripts/convert_to_epub.py ./book_photos -o book.epub --image-mode ocr
 ```
 
 ### 常用参数一览

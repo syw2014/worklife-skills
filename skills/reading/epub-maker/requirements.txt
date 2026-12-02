@@ -1,7 +1,14 @@
+# Core EPUB3 builder & validator (required for all formats, ~10 MB total)
+Pillow>=10.0.0
+lxml>=4.9.0
+
+# Format-specific parsers (install on demand to keep Windows setup fast)
+Markdown>=3.5
 PyMuPDF>=1.23.0
 python-docx>=1.1.0
 python-pptx>=0.6.23
-Markdown>=3.5
-Pillow>=10.0.0
-lxml>=4.9.0
-rapidocr-onnxruntime>=1.3.0
+
+# Optional: only needed for large scanned PDFs (>20 pages) on Windows/Linux
+# when host cloud vision / macOS Vision is not used:
+# rapidocr-onnxruntime>=1.3.0
+# opencv-python-headless>=4.8.0
