@@ -25,9 +25,19 @@
 
 ### 阅读与电子书（`skills/reading/`）
 
-| Skill | 核心能力 | 详细文档 | SkillHub 主页 |
+| Skill | 最新版本 | 核心能力 | 详细文档 | 安装 / 下载 |
+| :--- | :---: | :--- | :--- | :--- |
+| **[`epub-maker`](./skills/reading/epub-maker/)** | [`v1.0.1`](https://github.com/syw2014/worklife-skills/releases/tag/epub-maker-v1.0.1) | 将 **PDF（文字版 / Type 3 网页打印版 / 扫描版 OCR）、TXT、Markdown、Word (`.docx`)、PPT (`.pptx`)、图片/漫画/拍书截图** 一键重排为高品质 EPUB3 电子书。专项适配**微信读书**（日间 / 护眼 / 夜间深色模式与字体切换），自动生成 3:4 书架封面、双层级目录与严格 XML 校验。 | [代码与用法](./skills/reading/epub-maker/README.md) · [SKILL.md](./skills/reading/epub-maker/SKILL.md) | [SkillHub](https://skillhub.cn/skills/user_18966f99/epub-maker) · [Release ZIP](https://github.com/syw2014/worklife-skills/releases/tag/epub-maker-v1.0.1) |
+
+---
+
+## 版本发布记录（Releases）
+
+本仓库为多技能合集，采用 **`<skill-slug>-v<semver>`** 的独立版本标签规范，方便每个技能独立迭代、按需下载：
+
+| Release Tag | 发布日期 | 包含包与版本 | 说明 |
 | :--- | :--- | :--- | :--- |
-| **[`epub-maker`](./skills/reading/epub-maker/)** | 将 **PDF（文字版 / Type 3 网页打印版 / 扫描版 OCR）、TXT、Markdown、Word (`.docx`)、PPT (`.pptx`)、图片/漫画/拍书截图** 一键重排为高品质 EPUB3 电子书。专项适配**微信读书**（日间 / 护眼 / 夜间深色模式与字体切换），自动生成 3:4 书架封面、双层级目录与严格 XML 校验。 | [代码与用法 README](./skills/reading/epub-maker/README.md) · [SKILL.md](./skills/reading/epub-maker/SKILL.md) | [SkillHub 详情页](https://skillhub.cn/skills/user_18966f99/epub-maker) |
+| [`epub-maker-v1.0.1`](https://github.com/syw2014/worklife-skills/releases/tag/epub-maker-v1.0.1) | 2026-12-02 | `epub-maker` (`v1.0.1`) · 附件 `epub-maker-v1.0.1.zip` | 首发全格式 EPUB3 精排制作技能，专项适配微信读书、SkillHub 与 WorkBuddy |
 
 ---
 
