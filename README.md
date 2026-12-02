@@ -25,9 +25,48 @@
 
 ### 阅读与电子书（`skills/reading/`）
 
-| Skill | 核心能力 | 适用场景 / 关键词 | SkillHub 主页 |
+| Skill | 核心能力 | 详细文档 | SkillHub 主页 |
 | :--- | :--- | :--- | :--- |
-| **[`epub-maker`](./skills/reading/epub-maker/)** | 将 **PDF（文字版 / Type 3 网页打印版 / 扫描版 OCR）、TXT、Markdown、Word (`.docx`)、PPT (`.pptx`)、图片/漫画/拍书截图** 一键重排为高品质 EPUB3 电子书。专项适配**微信读书**（日间 / 护眼 / 夜间深色模式与字体切换），自动生成 3:4 书架封面、双层级目录与严格 XML 校验。 | PDF 转 EPUB、微信读书导入格式错乱、Word/PPT/TXT/图片转电子书、Kindle / Apple Books / 墨水屏排版 | [SkillHub 详情页](https://skillhub.cn/skills/user_18966f99/epub-maker) |
+| **[`epub-maker`](./skills/reading/epub-maker/)** | 将 **PDF（文字版 / Type 3 网页打印版 / 扫描版 OCR）、TXT、Markdown、Word (`.docx`)、PPT (`.pptx`)、图片/漫画/拍书截图** 一键重排为高品质 EPUB3 电子书。专项适配**微信读书**（日间 / 护眼 / 夜间深色模式与字体切换），自动生成 3:4 书架封面、双层级目录与严格 XML 校验。 | [代码与用法 README](./skills/reading/epub-maker/README.md) · [SKILL.md](./skills/reading/epub-maker/SKILL.md) | [SkillHub 详情页](https://skillhub.cn/skills/user_18966f99/epub-maker) |
+
+---
+
+## 代码结构与开发规范（Codebase Guide）
+
+```text
+worklife-skills/
+├── README.md                          # 仓库总览、分类导航与快速安装指南
+├── LICENSE                            # MIT 开源协议
+├── scripts/
+│   └── sync_skill.py                  # 一键同步技能到本机 Agent 目录并打包上传 ZIP
+└── skills/                            # 所有技能按场景分类存放
+    ├── reading/                       # 阅读与电子书
+    │   ├── README.md
+    │   └── epub-maker/
+    │       ├── SKILL.md               # Agent 元数据、触发词与工作流（SkillHub / Agent 读取）
+    │       ├── README.md              # 面向开发者的代码架构与命令行使用说明
+    │       ├── requirements.txt       # Python 依赖清单
+    │       ├── scripts/               # 可执行脚本（epub_builder.py / convert_to_epub.py）
+    │       └── references/            # 按需加载的深度参考文档
+    ├── productivity/                  # 办公与效率
+    ├── learning/                      # 学习与研究
+    ├── writing/                       # 写作与创作
+    ├── knowledge/                     # 知识管理与笔记
+    └── life/                          # 生活实用工具
+```
+
+### 如何新增或贡献一个 Skill
+
+1. **按场景放入对应分类目录**：在 `skills/<category>/<skill-slug>/` 下创建目录，至少包含 `SKILL.md`（供 AI Agent 与 SkillHub 解析）和 `README.md`（供人类开发者快速了解代码与用法）。
+2. **保持路径跨平台可移植**：`SKILL.md` 和脚本中统一使用相对路径（如 `scripts/xxx.py`），避免硬编码本机绝对路径，并在 `requirements.txt` 中声明外部依赖。
+3. **本地同步与打包发布**：
+   ```bash
+   # 同步到 ~/.agents/skills 与 ~/.workbuddy/skills，并打出干净的发布 ZIP
+   python3 scripts/sync_skill.py skills/<category>/<skill-slug> --zip-out dist/
+
+   # 校验并发布到 SkillHub
+   skillhub publish skills/<category>/<skill-slug> --dry-run
+   ```
 
 ---
 
@@ -55,37 +94,6 @@ npx skills add syw2014/worklife-skills
 ```bash
 git clone https://github.com/syw2014/worklife-skills.git
 cp -r worklife-skills/skills/reading/epub-maker ~/.agents/skills/
-```
-
----
-
-## 目录规范与维护脚本
-
-```text
-worklife-skills/
-├── README.md
-├── LICENSE
-├── scripts/
-│   └── sync_skill.py          # 一键将仓库内技能同步到本机 Agent 目录并打包上传 ZIP
-└── skills/
-    ├── reading/
-    │   └── epub-maker/
-    │       ├── SKILL.md
-    │       ├── requirements.txt
-    │       ├── scripts/
-    │       └── references/
-    ├── productivity/
-    ├── learning/
-    ├── writing/
-    ├── knowledge/
-    └── life/
-```
-
-本地同步与打包示例：
-
-```bash
-# 将指定技能同步到 ~/.agents/skills 与 ~/.workbuddy/skills，并生成可上传的 ZIP 包
-python3 scripts/sync_skill.py skills/reading/epub-maker --zip-out dist/
 ```
 
 ---
